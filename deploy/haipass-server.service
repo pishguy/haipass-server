@@ -1,0 +1,22 @@
+[Unit]
+Description=HaioPass Server selective proxy
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=-/etc/haipass-server/env
+ExecStart=/usr/local/bin/haipass-server run
+Restart=always
+RestartSec=5
+KillSignal=SIGTERM
+TimeoutStopSec=20
+LimitNOFILE=65536
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/haipass-server
+
+[Install]
+WantedBy=multi-user.target
