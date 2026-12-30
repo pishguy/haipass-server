@@ -35,6 +35,30 @@ install -m 755 target/release/haipass-server /usr/local/bin/haipass-server
 
 The binary has no desktop libraries (no GTK/WebKit/keyring).
 
+## Usage on a Linux server
+
+```bash
+git clone https://github.com/pishguy/haipass-server.git
+cd haipass-server
+cargo build --release
+
+sudo bash deploy/install.sh
+
+sudo haipass-server --config /var/lib/haipass-server login
+sudo systemctl restart haipass-server
+systemctl status haipass-server
+```
+
+Managing direct bypass domains:
+
+```bash
+sudo haipass-server --config /var/lib/haipass-server bypass add example.com,internal.local
+```
+
+The systemd service is enabled on boot, so after the initial login the server
+reconnects automatically after a reboot. See the sections below for OTP login
+options, bypass management and service details.
+
 ## Quick start (interactive)
 
 ```bash
