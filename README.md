@@ -1,8 +1,13 @@
 # HaioPass Server
 
-GUI-less Linux server build of HaioBypass. It logs in to a HaioGate account,
-connects to the tunnel, and exposes local HTTP + SOCKS5 proxies that route only
-the allowlisted domains through the tunnel; everything else goes direct.
+> **⚠️ Under development:** This project is still under active development.
+> Before using it on a server, carefully read the requirements, security notes,
+> and limitations in this README.
+
+GUI-less Linux server build of [HaioBypass](https://github.com/haioco/haiopass).
+It logs in to a HaioGate account, connects to the tunnel, and exposes local
+HTTP + SOCKS5 proxies that route only the allowlisted domains through the
+tunnel; everything else goes direct.
 
 No GUI, Tauri, WebView, GTK, X11, keyring or TUN dependency.
 
