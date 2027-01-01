@@ -9,6 +9,7 @@
 #![allow(clippy::needless_borrow)]
 
 pub mod config;
+pub mod connlog;
 pub mod device;
 pub mod domains;
 pub mod error;
@@ -961,11 +962,12 @@ async fn cmd_run(opts: &Options) -> Result<()> {
     http.set_bind(&opts.bind);
     http.start().await?;
 
-    // SOCKS5 (TCP + UDP). Uses the same live tunnel config; gaming mode keeps
-    // idle UDP associations alive longer (useful for game servers).
+    // SOCKS5 (TCP + UDP). Shares the HTTP proxy's live router so the direct
+    // bypass list also applies to SOCKS5 TCP and UDP connections.
     proxy::socks5::set_gaming_mode(store.get().gaming_mode);
     let mut socks = proxy::socks5::Socks5Server::new(opts.socks_port, shared.clone());
     socks.set_bind(&opts.bind);
+    socks.set_router(http.router());
     socks.start().await?;
 
     fs::write(&opts.pid_file, std::process::id().to_string())?;

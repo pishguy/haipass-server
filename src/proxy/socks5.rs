@@ -16,15 +16,19 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::{Notify, RwLock, Semaphore};
 
+use super::router::DomainRouter;
+use super::socks;
 use super::udp::{self, SocksAddress, MAX_DATAGRAM};
 use crate::config::GateConfig;
+use crate::connlog;
 use crate::error::{HaioError, Result};
 use crate::gate::client::{self, GateStream};
 use crate::gate::manager::SharedGateConfig;
+use std::collections::HashMap;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Idle sessions are closed: UDP has no close handshake, so a vanished client
@@ -73,6 +77,9 @@ pub struct Socks5Server {
     /// LAN interface IP or `0.0.0.0`. Also used as the UDP relay bind address.
     bind: String,
     gate_config: SharedGateConfig,
+    /// Optional live router shared with the HTTP proxy. When installed,
+    /// bypass/excluded domains connect DIRECT instead of through the gate.
+    router: Arc<std::sync::Mutex<Option<Arc<DomainRouter>>>>,
     running: Arc<RwLock<bool>>,
     notify: Arc<Notify>,
 }
@@ -92,9 +99,15 @@ impl Socks5Server {
             port,
             bind: "127.0.0.1".to_string(),
             gate_config,
+            router: Arc::new(std::sync::Mutex::new(None)),
             running: Arc::new(RwLock::new(false)),
             notify: Arc::new(Notify::new()),
         }
+    }
+
+    /// Share the live domain router so bypass domains go DIRECT over SOCKS5.
+    pub fn set_router(&self, router: Arc<DomainRouter>) {
+        *self.router.lock().unwrap_or_else(|p| p.into_inner()) = Some(router);
     }
 
     /// Override the bind address before `start()`. Also sets the UDP relay
@@ -119,6 +132,7 @@ impl Socks5Server {
 
         *self.running.write().await = true;
         let gate_config = self.gate_config.clone();
+        let router = self.router.clone();
         let running = self.running.clone();
         let notify = self.notify.clone();
 
@@ -144,13 +158,14 @@ impl Socks5Server {
                         };
                         let _ = stream.set_nodelay(true);
                         let config = gate_config.clone();
+                        let router = router.clone();
                         let permits = permits.clone();
                         tokio::spawn(async move {
                             let Ok(_permit) = permits.try_acquire_owned() else {
                                 tracing::warn!("SOCKS5 connection refused: association limit reached");
                                 return;
                             };
-                            if let Err(e) = handle_client(stream, config).await {
+                            if let Err(e) = handle_client(stream, config, router).await {
                                 tracing::debug!("SOCKS5 connection ended: {}", e);
                             }
                         });
@@ -173,7 +188,12 @@ impl Socks5Server {
     }
 }
 
-async fn handle_client(mut stream: TcpStream, config: SharedGateConfig) -> Result<()> {
+async fn handle_client(
+    mut stream: TcpStream,
+    config: SharedGateConfig,
+    router: Arc<std::sync::Mutex<Option<Arc<DomainRouter>>>>,
+) -> Result<()> {
+    let router = router.lock().unwrap_or_else(|p| p.into_inner()).clone();
     // Greeting: VER, NMETHODS, METHODS; only "no authentication" is offered,
     // and the listener is loopback-only.
     let mut head = [0u8; 2];
@@ -210,17 +230,55 @@ async fn handle_client(mut stream: TcpStream, config: SharedGateConfig) -> Resul
                 SocksAddress::Ip(addr) => (addr.ip().to_string(), addr.port()),
                 SocksAddress::Domain(host, port) => (host, port),
             };
-            let tunnel = match dial_with_retry(&config, &host, port).await {
-                Ok(tunnel) => tunnel,
-                Err(e) => {
-                    let _ = send_reply(&mut stream, 0x05, none_address()).await;
-                    return Err(e);
+            let use_tunnel = router
+                .as_ref()
+                .map(|r| r.should_proxy(&host))
+                .unwrap_or(true);
+            let route = if use_tunnel { "tunnel" } else { "direct" };
+            let conn_id = connlog::start(
+                "socks5",
+                &host,
+                port,
+                connlog::endpoint_url("tcp", &host, port),
+                route,
+            );
+            if use_tunnel {
+                match dial_with_retry(&config, &host, port).await {
+                    Ok(tunnel) => {
+                        if let Err(e) = send_reply(&mut stream, 0x00, none_address()).await {
+                            connlog::finish(conn_id, Some(e.to_string()));
+                            return Err(e);
+                        }
+                        let result = relay_tcp(stream, tunnel, conn_id).await;
+                        connlog::finish(conn_id, result.as_ref().err().map(|e| e.to_string()));
+                        result
+                    }
+                    Err(e) => {
+                        let _ = send_reply(&mut stream, 0x05, none_address()).await;
+                        connlog::finish(conn_id, Some(e.to_string()));
+                        Err(e)
+                    }
                 }
-            };
-            send_reply(&mut stream, 0x00, none_address()).await?;
-            relay_tcp(stream, tunnel).await
+            } else {
+                match socks::dial_direct(&host, port).await {
+                    Ok(remote) => {
+                        if let Err(e) = send_reply(&mut stream, 0x00, none_address()).await {
+                            connlog::finish(conn_id, Some(e.to_string()));
+                            return Err(e);
+                        }
+                        let result = relay_tcp(stream, remote, conn_id).await;
+                        connlog::finish(conn_id, result.as_ref().err().map(|e| e.to_string()));
+                        result
+                    }
+                    Err(e) => {
+                        let _ = send_reply(&mut stream, 0x05, none_address()).await;
+                        connlog::finish(conn_id, Some(e.to_string()));
+                        Err(e)
+                    }
+                }
+            }
         }
-        CMD_UDP_ASSOCIATE => run_udp_association(stream, &config).await,
+        CMD_UDP_ASSOCIATE => run_udp_association(stream, &config, router).await,
         _ => {
             let _ = send_reply(&mut stream, 0x07, none_address()).await;
             Err(HaioError::Proxy("unsupported SOCKS5 command".into()))
@@ -314,7 +372,10 @@ async fn dial_with_retry(
     }
 }
 
-async fn relay_tcp(mut client: TcpStream, tunnel: GateStream) -> Result<()> {
+async fn relay_tcp<S>(mut client: TcpStream, tunnel: S, conn_id: u64) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     let (mut client_read, mut client_write) = client.split();
     let (mut tunnel_read, mut tunnel_write) = tokio::io::split(tunnel);
     let mut to_tunnel = vec![0u8; BUFFER_SIZE];
@@ -332,6 +393,7 @@ async fn relay_tcp(mut client: TcpStream, tunnel: GateStream) -> Result<()> {
                     // uploads do not stall until the next write/close.
                     tunnel_write.flush().await?;
                     crate::traffic::add_sent(n as u64);
+                    connlog::add_sent(conn_id, n as u64);
                 }
                 result = tunnel_read.read(&mut to_client) => {
                     let n = result?;
@@ -339,6 +401,7 @@ async fn relay_tcp(mut client: TcpStream, tunnel: GateStream) -> Result<()> {
                     client_write.write_all(&to_client[..n]).await?;
                     client_write.flush().await?;
                     crate::traffic::add_recv(n as u64);
+                    connlog::add_recv(conn_id, n as u64);
                 }
             }
             Ok::<bool, std::io::Error>(true)
@@ -357,7 +420,12 @@ async fn relay_tcp(mut client: TcpStream, tunnel: GateStream) -> Result<()> {
     Ok(())
 }
 
-async fn run_udp_association(mut control: TcpStream, config: &SharedGateConfig) -> Result<()> {
+async fn run_udp_association(
+    mut control: TcpStream,
+    config: &SharedGateConfig,
+    router: Option<Arc<DomainRouter>>,
+) -> Result<()> {
+    let _ = &router;
     let gate_config = current_config(config).await?;
     let tunnel = client::dial_udp(&gate_config).await?;
 
@@ -366,7 +434,7 @@ async fn run_udp_association(mut control: TcpStream, config: &SharedGateConfig) 
     // 0.0.0.0) can now serve UDP clients on that network too. Reply with the
     // control connection's local IP so the client sends datagrams to the
     // address that actually reached us, not to its own loopback.
-    let udp = UdpSocket::bind(format!("{}:0", udp_bind())).await?;
+    let udp = Arc::new(UdpSocket::bind(format!("{}:0", udp_bind())).await?);
     let relay_port = udp.local_addr()?.port();
     let local_ip = control.local_addr().ok().map(|a| a.ip());
     let reply_ip = local_ip.unwrap_or_else(|| {
@@ -381,11 +449,15 @@ async fn run_udp_association(mut control: TcpStream, config: &SharedGateConfig) 
     let peer_ip = control.peer_addr().ok().map(|addr| addr.ip());
     let (mut tunnel_read, mut tunnel_write) = tokio::io::split(tunnel);
     let mut client_udp: Option<SocketAddr> = None;
+    let client_udp_shared = Arc::new(std::sync::Mutex::new(None::<SocketAddr>));
+    let mut direct_socks: HashMap<SocketAddr, Arc<UdpSocket>> = HashMap::new();
+    let mut direct_tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
     let mut datagram = vec![0u8; 65535];
     let mut pending: Vec<u8> = Vec::with_capacity(BUFFER_SIZE);
     let mut pending_pos = 0usize;
     let mut reply = Vec::with_capacity(4 + 16 + 2 + MAX_DATAGRAM);
     let mut chunk = vec![0u8; BUFFER_SIZE];
+    let mut udp_conns: HashMap<SocketAddr, u64> = HashMap::new();
 
     let idle_for = idle_timeout();
     let idle = tokio::time::sleep(idle_for);
@@ -410,6 +482,9 @@ async fn run_udp_association(mut control: TcpStream, config: &SharedGateConfig) 
                     }
                 }
                 client_udp = Some(from);
+                *client_udp_shared
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner()) = Some(from);
 
                 let Some((frag, address, payload)) = udp::parse_socks5_udp(&datagram[..length]) else {
                     continue;
@@ -417,6 +492,14 @@ async fn run_udp_association(mut control: TcpStream, config: &SharedGateConfig) 
                 if frag != 0 || payload.is_empty() || payload.len() > MAX_DATAGRAM {
                     continue;
                 }
+                let (target_host, target_port) = match &address {
+                    SocksAddress::Ip(addr) => (addr.ip().to_string(), addr.port()),
+                    SocksAddress::Domain(host, port) => (host.clone(), *port),
+                };
+                let use_tunnel = router
+                    .as_ref()
+                    .map(|r| r.should_proxy(&target_host))
+                    .unwrap_or(true);
                 let destination = match address {
                     SocksAddress::Ip(addr) => addr,
                     SocksAddress::Domain(host, port) => match resolve(&host, port).await {
@@ -424,8 +507,56 @@ async fn run_udp_association(mut control: TcpStream, config: &SharedGateConfig) 
                         None => continue,
                     },
                 };
-                tunnel_write.write_all(&udp::encode_frame(destination, payload)).await?;
-                tunnel_write.flush().await?;
+                let conn_id = *udp_conns.entry(destination).or_insert_with(|| {
+                    connlog::start(
+                        "socks5-udp",
+                        &target_host,
+                        target_port,
+                        connlog::endpoint_url("udp", &target_host, target_port),
+                        if use_tunnel { "tunnel" } else { "direct" },
+                    )
+                });
+                connlog::add_sent(conn_id, payload.len() as u64);
+                if use_tunnel {
+                    tunnel_write.write_all(&udp::encode_frame(destination, payload)).await?;
+                    tunnel_write.flush().await?;
+                } else {
+                    let sock = if let Some(existing) = direct_socks.get(&destination) {
+                        existing.clone()
+                    } else {
+                        let sock = Arc::new(UdpSocket::bind("0.0.0.0:0").await?);
+                        sock.connect(destination).await?;
+                        let reply_sock = sock.clone();
+                        let client_udp_ref = client_udp_shared.clone();
+                        let client_udp_out = udp.clone();
+                        direct_tasks.push(tokio::spawn(async move {
+                            let mut buf = vec![0u8; 65535];
+                            loop {
+                                let n = match reply_sock.recv(&mut buf).await {
+                                    Ok(0) | Err(_) => break,
+                                    Ok(n) => n,
+                                };
+                                connlog::add_recv(conn_id, n as u64);
+                                let client_addr = *client_udp_ref
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner());
+                                if let Some(client_addr) = client_addr {
+                                    let mut out =
+                                        Vec::with_capacity(4 + 16 + 2 + MAX_DATAGRAM);
+                                    udp::encode_socks5_udp_into(
+                                        &mut out,
+                                        destination,
+                                        &buf[..n],
+                                    );
+                                    let _ = client_udp_out.send_to(&out, client_addr).await;
+                                }
+                            }
+                        }));
+                        direct_socks.insert(destination, sock.clone());
+                        sock
+                    };
+                    sock.send(payload).await?;
+                }
             }
             result = tunnel_read.read(&mut chunk) => {
                 let length = result?;
@@ -437,6 +568,17 @@ async fn run_udp_association(mut control: TcpStream, config: &SharedGateConfig) 
                     return Err(HaioError::Proxy("UDP frame buffer overflow".into()));
                 }
                 while let Some((frame, consumed)) = udp::decode_frame(&pending[pending_pos..]) {
+                    let conn_id = *udp_conns.entry(frame.address).or_insert_with(|| {
+                        let host = frame.address.ip().to_string();
+                        connlog::start(
+                            "socks5-udp",
+                            &host,
+                            frame.address.port(),
+                            connlog::endpoint_url("udp", &host, frame.address.port()),
+                            "tunnel",
+                        )
+                    });
+                    connlog::add_recv(conn_id, frame.payload.len() as u64);
                     if let Some(client_addr) = client_udp {
                         // Reuse one reply buffer: a datagram-per-allocation
                         // reply path dominated CPU on DNS-heavy workloads.
@@ -456,6 +598,12 @@ async fn run_udp_association(mut control: TcpStream, config: &SharedGateConfig) 
         idle.as_mut().reset(tokio::time::Instant::now() + idle_for);
     }
 
+    for task in direct_tasks {
+        task.abort();
+    }
+    for conn_id in udp_conns.into_values() {
+        connlog::finish(conn_id, None);
+    }
     Ok(())
 }
 
